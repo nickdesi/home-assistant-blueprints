@@ -1,0 +1,372 @@
+blueprint:
+  name: "⚡ Pilote Intelligent de Recharge VE (Heures Creuses, Cible & Garde-fous) v2"
+  description: >
+    Pilotage universel de la recharge d'un véhicule électrique (Renault, Tesla, Peugeot, MG, VW…)
+    via une borne, un câble nomade (CRO Tuya) ou une prise connectée.
+
+
+    **Fonctionnalités**
+
+    - Démarrage automatique en Heures Creuses (Linky, Tempo ou tout capteur tarifaire).
+
+    - Mode Charge Forcée sélectionnable, remis automatiquement en mode Auto en fin de session.
+
+    - Arrêt à la cible batterie (%) avec hystérésis anti micro-sessions.
+
+    - **Garde-fou physique anti-bips** : aucun ordre n'est envoyé au chargeur si aucun branchement n'est avéré.
+
+    - **Interception Heures Pleines** : un chargeur qui démarre seul (rebranchement 230 V, micro-coupure)
+    est coupé, détection par la puissance active réelle.
+
+    - Ordres Stop/Start en boucle vérifiée (3 essais max) et watchdog toutes les 15 minutes.
+
+    - Immunité aux bornes publiques : la charge n'est jamais évaluée sur la seule télématique du véhicule.
+
+    - Coupure d'urgence en cas de surchauffe, sans redémarrage avant refroidissement.
+  domain: automation
+  author: "Nicolas (Nick63 - HACF)"
+  source_url: https://github.com/nickdesi/home-assistant-blueprints/blob/main/blueprints/automation/recharge_intelligente_ve.yaml
+  homeassistant:
+    min_version: "2024.10.0"
+
+  input:
+    vehicule:
+      name: "🚗 Véhicule"
+      icon: mdi:car-electric
+      input:
+        entity_soc:
+          name: Niveau de batterie (SoC %)
+          selector:
+            entity:
+              domain: sensor
+        entity_plugged:
+          name: Câble branché (télématique véhicule)
+          description: "Optionnel. Binaire 'on' quand le câble est branché au véhicule."
+          default: []
+          selector:
+            entity:
+              domain: binary_sensor
+        entity_home:
+          name: Véhicule au domicile
+          description: >
+            Optionnel mais recommandé si vous renseignez le capteur de branchement télématique :
+            évite de réagir à une charge sur borne publique. Accepte un binary_sensor ('on') ou un
+            device_tracker / person ('home').
+          default: []
+          selector:
+            entity:
+              domain: [binary_sensor, device_tracker, person]
+        entity_target_soc:
+          name: Cible de charge (%)
+          description: "Optionnel (input_number ou number). 80 % si vide."
+          default: []
+          selector:
+            entity:
+              domain: [input_number, number]
+        hysteresis:
+          name: Hystérésis de relance (%)
+          description: "Pas de nouvelle session si la batterie est à moins de X % de la cible."
+          default: 3
+          selector:
+            number:
+              min: 0
+              max: 10
+              unit_of_measurement: "%"
+
+    chargeur:
+      name: "🔌 Chargeur / Borne / Prise"
+      icon: mdi:ev-station
+      input:
+        entity_start:
+          name: Entité de démarrage
+          description: "Bouton (pressé) ou switch (allumé) qui lance la charge."
+          selector:
+            entity:
+              domain: [button, switch]
+        entity_stop:
+          name: Entité d'arrêt
+          description: "Bouton (pressé) ou switch (éteint) qui coupe la charge. Peut être le même switch."
+          selector:
+            entity:
+              domain: [button, switch]
+        entity_power:
+          name: Puissance active du chargeur (W)
+          description: >
+            Vérité terrain : détecte une charge même quand l'état du chargeur reste figé
+            (redémarrage 230 V). Fourni par toute borne connectée ou prise avec mesure.
+          selector:
+            entity:
+              domain: sensor
+        power_threshold:
+          name: Seuil de puissance « en charge » (W)
+          default: 100
+          selector:
+            number:
+              min: 20
+              max: 1000
+              unit_of_measurement: W
+        entity_charger_state:
+          name: État du chargeur
+          description: "Optionnel (ex : idle, plugged_in, waiting, paused, charging)."
+          default: []
+          selector:
+            entity:
+              domain: sensor
+        charging_states:
+          name: États « en charge »
+          default: [charging]
+          selector:
+            text:
+              multiple: true
+        plugged_states:
+          name: États « véhicule branché »
+          description: "Doit inclure paused et charging pour éviter les faux débranchements."
+          default: [plugged_in, waiting, paused, charging]
+          selector:
+            text:
+              multiple: true
+        entity_current:
+          name: Consigne d'ampérage
+          description: "Optionnel. Réglée uniquement avant un démarrage, et seulement si elle est inférieure au nominal (anti-bips)."
+          default: []
+          selector:
+            entity:
+              domain: number
+        nominal_current:
+          name: Courant nominal (A)
+          default: 16
+          selector:
+            number:
+              min: 6
+              max: 32
+              unit_of_measurement: A
+
+    tarification:
+      name: "💶 Tarif & Stratégie"
+      icon: mdi:cash-clock
+      input:
+        entity_tariff:
+          name: Capteur de tarif
+          description: "Optionnel (ex : sensor.linky_current_price). Si vide, la charge est autorisée à toute heure."
+          default: []
+          selector:
+            entity:
+              domain: [sensor, binary_sensor, select, input_select, input_boolean]
+        offpeak_values:
+          name: Valeurs « Heures Creuses »
+          description: "États exacts du capteur en heures creuses."
+          default: [HEURE CREUSE]
+          selector:
+            text:
+              multiple: true
+        mode_select:
+          name: Sélecteur de mode
+          description: "Optionnel (input_select / select). Si vide, le mode Heures Creuses s'applique."
+          default: []
+          selector:
+            entity:
+              domain: [input_select, select]
+        forced_option:
+          name: Option « Charge Forcée »
+          default: Charge Forcée (Max)
+          selector:
+            text:
+        auto_option:
+          name: Option « Heures Creuses (Auto) »
+          description: "Option rétablie en fin de session forcée ou au débranchement."
+          default: Heures Creuses (Auto)
+          selector:
+            text:
+        intercept_peak:
+          name: Couper les charges démarrées en Heures Pleines
+          description: "Hors mode forcé, toute charge détectée hors heures creuses est stoppée."
+          default: true
+          selector:
+            boolean:
+
+    securite:
+      name: "🛡️ Sécurité thermique"
+      icon: mdi:shield-alert
+      collapsed: true
+      input:
+        entity_temperature:
+          name: Température boîtier / prise
+          default: []
+          selector:
+            entity:
+              domain: sensor
+        max_temperature:
+          name: Seuil critique (°C)
+          description: "Coupure immédiate. Pas de redémarrage avant d'être redescendu 10 °C en dessous."
+          default: 65
+          selector:
+            number:
+              min: 45
+              max: 80
+              unit_of_measurement: "°C"
+
+mode: queued
+max: 5
+max_exceeded: silent
+
+triggers:
+  - trigger: state
+    entity_id: !input entity_tariff
+    id: tarif
+  - trigger: state
+    entity_id: !input mode_select
+    id: mode
+  - trigger: state
+    entity_id: !input entity_plugged
+    to: "on"
+    id: branchement
+  - trigger: state
+    entity_id: !input entity_plugged
+    to: "off"
+    for: { minutes: 2 }
+    id: debranchement
+  - trigger: state
+    entity_id: !input entity_charger_state
+    id: etat_chargeur
+  - trigger: state
+    entity_id: !input entity_charger_state
+    to: !input charging_states
+    for: { seconds: 5 }
+    id: watchdog
+  - trigger: numeric_state
+    entity_id: !input entity_power
+    above: !input power_threshold
+    id: puissance
+  - trigger: state
+    entity_id: !input entity_soc
+    not_to: [unavailable, unknown]
+    id: soc
+  - trigger: state
+    entity_id: !input entity_target_soc
+    id: cible
+  - trigger: numeric_state
+    entity_id: !input entity_temperature
+    above: !input max_temperature
+    id: surchauffe
+  - trigger: homeassistant
+    event: start
+    id: demarrage_ha
+  - trigger: time_pattern
+    minutes: /15
+    id: watchdog
+
+variables:
+  soc_sensor: !input entity_soc
+  plug_sensor: !input entity_plugged
+  home_sensor: !input entity_home
+  target_input: !input entity_target_soc
+  hyst: !input hysteresis
+  start_entity: !input entity_start
+  stop_entity: !input entity_stop
+  power_sensor: !input entity_power
+  power_min: !input power_threshold
+  state_sensor: !input entity_charger_state
+  charging_states: !input charging_states
+  plugged_states: !input plugged_states
+  current_entity: !input entity_current
+  nominal: !input nominal_current
+  tariff_sensor: !input entity_tariff
+  offpeak_values: !input offpeak_values
+  mode_entity: !input mode_select
+  forced_option: !input forced_option
+  auto_option: !input auto_option
+  intercept_peak: !input intercept_peak
+  temp_sensor: !input entity_temperature
+  temp_max: !input max_temperature
+
+  is_charging: >-
+    {{ states(power_sensor) | float(0) > power_min
+       or (state_sensor | length > 0 and states(state_sensor) in charging_states) }}
+  at_home: >-
+    {{ not home_sensor or states(home_sensor) in ['on', 'home'] }}
+  is_plugged: >-
+    {{ is_charging
+       or (state_sensor | length > 0 and states(state_sensor) in plugged_states)
+       or (plug_sensor | length > 0 and at_home and is_state(plug_sensor, 'on')) }}
+  target: "{{ states(target_input) | float(80) if target_input else 80 }}"
+  soc: "{{ states(soc_sensor) | float(-1) }}"
+  is_forced: "{{ mode_entity | length > 0 and states(mode_entity) == forced_option }}"
+  is_offpeak: "{{ not tariff_sensor or states(tariff_sensor) in offpeak_values }}"
+  cooled_down: >-
+    {{ not temp_sensor or states(temp_sensor) | float(0) < temp_max - 10 }}
+  # Les démarrages ne sont tentés que sur un événement « nouveau » (tarif, mode, branchement,
+  # cible, redémarrage HA) pour ne jamais réveiller le chargeur en boucle.
+  new_plug_event: >-
+    {{ trigger.id == 'etat_chargeur' and trigger.from_state is not none
+       and trigger.from_state.state not in plugged_states }}
+  start_allowed: >-
+    {{ trigger.id in ['tarif', 'mode', 'branchement', 'cible', 'demarrage_ha'] or new_plug_event }}
+  decision: >-
+    {% if trigger.id == 'surchauffe' %}stop
+    {% elif is_charging and soc >= 0 and soc >= target %}stop_target
+    {% elif is_charging and intercept_peak and not (is_forced or is_offpeak) %}stop
+    {% elif is_forced and not is_plugged and trigger.id in ['debranchement', 'etat_chargeur'] %}reset
+    {% elif not is_charging and is_plugged and (is_forced or is_offpeak) and cooled_down
+         and (soc < 0 or soc < target - hyst) and start_allowed %}start
+    {% else %}none{% endif %}
+
+actions:
+  - choose:
+      - alias: Arrêt de la charge (cible, heures pleines ou surchauffe)
+        conditions: "{{ decision in ['stop', 'stop_target'] }}"
+        sequence:
+          - delay: { seconds: 1 }
+          - repeat:
+              sequence:
+                - if: "{{ stop_entity.startswith('button.') }}"
+                  then:
+                    - action: button.press
+                      target: { entity_id: "{{ stop_entity }}" }
+                  else:
+                    - action: switch.turn_off
+                      target: { entity_id: "{{ stop_entity }}" }
+                - delay: { seconds: 2 }
+              until:
+                - condition: template
+                  value_template: >-
+                    {{ repeat.index >= 3
+                       or not (states(power_sensor) | float(0) > power_min
+                               or (state_sensor | length > 0 and states(state_sensor) in charging_states)) }}
+          - if: "{{ decision == 'stop_target' and is_forced }}"
+            then:
+              - action: "{{ mode_entity.split('.')[0] }}.select_option"
+                target: { entity_id: "{{ mode_entity }}" }
+                data: { option: "{{ auto_option }}" }
+
+      - alias: Retour au mode Auto après débranchement
+        conditions: "{{ decision == 'reset' }}"
+        sequence:
+          - action: "{{ mode_entity.split('.')[0] }}.select_option"
+            target: { entity_id: "{{ mode_entity }}" }
+            data: { option: "{{ auto_option }}" }
+
+      - alias: Démarrage de la charge (branchement avéré uniquement)
+        conditions: "{{ decision == 'start' }}"
+        sequence:
+          - if: "{{ current_entity | length > 0 and states(current_entity) | float(0) < nominal }}"
+            then:
+              - action: number.set_value
+                target: { entity_id: "{{ current_entity }}" }
+                data: { value: "{{ nominal }}" }
+              - delay: { seconds: 2 }
+          - repeat:
+              sequence:
+                - if: "{{ start_entity.startswith('button.') }}"
+                  then:
+                    - action: button.press
+                      target: { entity_id: "{{ start_entity }}" }
+                  else:
+                    - action: switch.turn_on
+                      target: { entity_id: "{{ start_entity }}" }
+                - delay: { seconds: 3 }
+              until:
+                - condition: template
+                  value_template: >-
+                    {{ repeat.index >= 3
+                       or states(power_sensor) | float(0) > power_min
+                       or (state_sensor | length > 0 and states(state_sensor) in charging_states) }}
